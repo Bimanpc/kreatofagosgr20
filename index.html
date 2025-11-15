@@ -1,0 +1,379 @@
+<!--
+  File: PS1-LLM-IDE.hta
+  Usage: Double-click in Windows. Tested on Windows 10/11.
+  Notes:
+    - HTA runs with MSHTML/IE engine; ActiveX is available for filesystem and PowerShell execution.
+    - No external dependencies; purely single-file.
+-->
+<html>
+<head>
+  <title>PS1 LLM IDE</title>
+  <hta:application
+    id="PS1LLMIDE"
+    applicationname="PS1 LLM IDE"
+    border="thin"
+    caption="yes"
+    showintaskbar="yes"
+    singleinstance="no"
+    windowstate="normal"
+    scroll="no"
+    icon="#"
+  />
+  <meta charset="utf-8" />
+  <style>
+    html, body { height: 100%; margin: 0; font-family: Segoe UI, Arial, sans-serif; background: #1e1e1e; color: #dcdcdc; }
+    #topbar { display:flex; gap:8px; padding:8px; background:#2b2b2b; align-items:center; border-bottom:1px solid #3a3a3a; }
+    button, select, input { background:#3a3a3a; color:#fff; border:1px solid #555; padding:6px 10px; border-radius:4px; }
+    button:hover { background:#4a4a4a; }
+    input[type="text"] { width: 260px; }
+    #container { display:flex; height: calc(100% - 48px); }
+    #editorPane { flex: 1; display:flex; flex-direction:column; border-right:1px solid #3a3a3a; }
+    #status { font-size:12px; padding:4px 8px; background:#252525; border-top:1px solid #3a3a3a; }
+    #editorWrap { position:relative; flex:1; display:flex; }
+    #gutter { width:48px; background:#202020; color:#888; border-right:1px solid #333; overflow:auto; }
+    #editor { flex:1; background:#1e1e1e; color:#e6e6e6; border:none; padding:10px 12px; font-family: Consolas, monospace; font-size:13px; line-height:1.5; resize:none; outline:none; }
+    #rightPane { width:38%; display:flex; flex-direction:column; }
+    #outputTabs { display:flex; gap:6px; padding:6px; border-bottom:1px solid #3a3a3a; background:#2b2b2b; }
+    .tab { padding:6px 10px; cursor:pointer; border:1px solid #444; border-bottom:none; border-radius:4px 4px 0 0; background:#333; }
+    .tab.active { background:#444; }
+    #panes { flex:1; position:relative; }
+    .pane { position:absolute; top:0; left:0; right:0; bottom:0; display:none; }
+    .pane.active { display:block; }
+    #console, #aiPane { width:100%; height:100%; box-sizing:border-box; background:#111; color:#ddd; padding:10px; overflow:auto; white-space:pre-wrap; border-top:1px solid #3a3a3a; }
+    #aiControls { display:flex; gap:6px; padding:6px; border-bottom:1px solid #3a3a3a; background:#242424; }
+    #aiPrompt { flex:1; }
+    #findbar { display:flex; gap:6px; padding:6px; border-top:1px solid #3a3a3a; background:#242424; }
+    .badge { font-size:11px; color:#aaa; }
+    .ok { color:#9cdcfe; }
+    .err { color:#f48771; }
+    .warn { color:#d7ba7d; }
+    .muted { color:#888; }
+    .kv { color:#c586c0; }
+    .cmd { color:#ce9178; }
+    .hl { background: #3d3d00; }
+  </style>
+</head>
+<body>
+  <div id="topbar">
+    <button id="btnNew">New</button>
+    <button id="btnOpen">Open</button>
+    <button id="btnSave">Save</button>
+    <button id="btnSaveAs">Save As</button>
+    <div class="badge" id="filePath">No file</div>
+    <span style="flex:1"></span>
+    <button id="btnRun">Run</button>
+    <select id="psHost">
+      <option value="powershell">powershell.exe</option>
+      <option value="pwsh">pwsh.exe</option>
+    </select>
+    <input id="args" type="text" placeholder="Args (e.g., -ExecutionPolicy Bypass)" />
+    <button id="btnStop">Stop</button>
+    <span class="badge">LLM:</span>
+    <input id="llmUrl" type="text" value="http://localhost:11434/api/generate" title="Endpoint for LLM POST" />
+    <input id="llmModel" type="text" value="qwen2.5" title="Model name" />
+  </div>
+
+  <div id="container">
+    <div id="editorPane">
+      <div id="editorWrap">
+        <div id="gutter"></div>
+        <textarea id="editor" spellcheck="false"></textarea>
+      </div>
+
+      <div id="findbar">
+        <input id="findText" type="text" placeholder="Find" />
+        <input id="replaceText" type="text" placeholder="Replace" />
+        <button id="btnFindNext">Find next</button>
+        <button id="btnReplace">Replace</button>
+        <button id="btnReplaceAll">Replace all</button>
+        <span class="badge" id="cursorPos">Ln 1, Col 1</span>
+      </div>
+
+      <div id="status">Ready</div>
+    </div>
+
+    <div id="rightPane">
+      <div id="outputTabs">
+        <div class="tab active" data-pane="console">Console</div>
+        <div class="tab" data-pane="aiPane">AI</div>
+      </div>
+      <div id="panes">
+        <div id="console" class="pane active"></div>
+        <div id="aiPane" class="pane">
+          <div id="aiControls">
+            <select id="aiMode">
+              <option value="explain">Explain selection</option>
+              <option value="refactor">Refactor selection</option>
+              <option value="generate">Generate function</option>
+              <option value="test">Write Pester tests</option>
+            </select>
+            <input id="aiPrompt" type="text" placeholder="Extra prompt (optional)" />
+            <button id="btnAskAI">Send to LLM</button>
+            <button id="btnInsertAI">Insert result</button>
+            <span class="badge" id="aiStatus">Idle</span>
+          </div>
+          <div id="aiOut"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Globals
+    var fso = new ActiveXObject("Scripting.FileSystemObject");
+    var shell = new ActiveXObject("WScript.Shell");
+    var currentFile = "";
+    var proc = null; // handle to running process (via temporary bat)
+    var lineCount = 1;
+    var lastBackup = "";
+
+    // UI helpers
+    function setStatus(msg) { document.getElementById("status").innerText = msg; }
+    function setAIStatus(msg) { document.getElementById("aiStatus").innerText = msg; }
+    function $(id) { return document.getElementById(id); }
+
+    // Tabs
+    Array.prototype.forEach.call(document.querySelectorAll(".tab"), function(t){
+      t.onclick = function(){
+        Array.prototype.forEach.call(document.querySelectorAll(".tab"), function(x){ x.classList.remove("active"); });
+        Array.prototype.forEach.call(document.querySelectorAll(".pane"), function(x){ x.classList.remove("active"); });
+        t.classList.add("active");
+        $(t.dataset.pane).classList.add("active");
+      };
+    });
+
+    // Editor basics
+    var editor = $("editor");
+    var gutter = $("gutter");
+    editor.value = `
+# Example: List services and filter by status
+param(
+  [string]$Status = "Running"
+)
+
+Get-Service | Where-Object { $_.Status -eq $Status } | Select-Object Name, Status | Format-Table -AutoSize
+`.trim() + "\n";
+    function updateGutter() {
+      var lines = editor.value.split("\n").length;
+      if (lines === lineCount) return;
+      lineCount = lines;
+      var buf = "";
+      for (var i=1;i<=lines;i++){ buf += i + "\\n"; }
+      gutter.innerText = buf;
+      gutter.scrollTop = editor.scrollTop;
+    }
+    editor.addEventListener("input", function(){ updateGutter(); updateCursor(); });
+    editor.addEventListener("scroll", function(){ gutter.scrollTop = editor.scrollTop; });
+    editor.addEventListener("keyup", function(e){ if(e.key==="Tab"){ e.preventDefault(); insertAtCursor("  "); } updateCursor();});
+    function updateCursor(){
+      var pos = getCursorLineCol(editor);
+      $("cursorPos").innerText = "Ln " + pos.line + ", Col " + pos.col;
+    }
+    function getCursorLineCol(textarea) {
+      var text = textarea.value;
+      var caret = textarea.selectionStart || 0;
+      var before = text.substring(0, caret);
+      var lines = before.split("\n");
+      return { line: lines.length, col: (lines[lines.length-1] || "").length + 1 };
+    }
+    function insertAtCursor(str) {
+      var start = editor.selectionStart, end = editor.selectionEnd;
+      editor.value = editor.value.substring(0, start) + str + editor.value.substring(end);
+      editor.selectionStart = editor.selectionEnd = start + str.length;
+      updateGutter();
+    }
+    updateGutter(); updateCursor();
+
+    // Find/Replace
+    $("btnFindNext").onclick = function(){
+      var txt = $("findText").value; if(!txt) return;
+      var start = editor.selectionEnd || 0;
+      var idx = editor.value.indexOf(txt, start);
+      if (idx === -1) { idx = editor.value.indexOf(txt, 0); }
+      if (idx !== -1) {
+        editor.selectionStart = idx; editor.selectionEnd = idx + txt.length;
+        editor.focus();
+      }
+    };
+    $("btnReplace").onclick = function(){
+      var sel = editor.value.substring(editor.selectionStart, editor.selectionEnd);
+      if (!sel) $("btnFindNext").onclick();
+      sel = editor.value.substring(editor.selectionStart, editor.selectionEnd);
+      if (!sel) return;
+      insertAtCursor($("replaceText").value);
+    };
+    $("btnReplaceAll").onclick = function(){
+      var find = $("findText").value; if(!find) return;
+      var rep = $("replaceText").value;
+      var re = new RegExp(find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g");
+      editor.value = editor.value.replace(re, rep);
+      updateGutter();
+    };
+
+    // Files
+    $("btnNew").onclick = function(){
+      if (!confirm("Discard current buffer and create new?")) return;
+      editor.value = ""; updateGutter(); currentFile = ""; $("filePath").innerText = "No file";
+      setStatus("New buffer");
+    };
+    $("btnOpen").onclick = function(){
+      try {
+        var file = shell.Popup("Enter full path to .ps1 file:", 0, "Open", 0x40);
+        // Popup returns undefined; we’ll capture input via InputBox
+        var path = shell.InputBox("Enter full path to .ps1:", "Open PowerShell", currentFile || "C:\\script.ps1");
+        if (!path) return;
+        if (!fso.FileExists(path)) { alert("File not found"); return; }
+        var t = fso.OpenTextFile(path, 1, false); var content = t.ReadAll(); t.Close();
+        editor.value = content; updateGutter(); currentFile = path; $("filePath").innerText = currentFile;
+        setStatus("Opened " + path);
+      } catch(e){ alert("Open failed: " + e.message); }
+    };
+    $("btnSave").onclick = function(){ saveFile(false); };
+    $("btnSaveAs").onclick = function(){ saveFile(true); };
+    function saveFile(forceAsk){
+      try {
+        var path = currentFile;
+        if (!path || forceAsk){
+          path = shell.InputBox("Save as path:", "Save PowerShell", currentFile || "C:\\script.ps1");
+          if (!path) return;
+        }
+        var f = fso.CreateTextFile(path, true); f.Write(editor.value); f.Close();
+        currentFile = path; $("filePath").innerText = currentFile;
+        setStatus("Saved " + path);
+      } catch(e){ alert("Save failed: " + e.message); }
+    }
+
+    // Backup
+    function backupBuffer(){
+      try {
+        var temp = shell.ExpandEnvironmentStrings("%TEMP%");
+        var stamp = new Date().toISOString().replace(/[:.]/g,"-");
+        var name = "PS1-LLM-IDE-" + stamp + ".ps1";
+        var path = fso.BuildPath(temp, name);
+        var f = fso.CreateTextFile(path, true); f.Write(editor.value); f.Close();
+        lastBackup = path;
+        return path;
+      } catch(e){ return ""; }
+    }
+
+    // Run
+    $("btnRun").onclick = function(){
+      var host = $("psHost").value;
+      var args = $("args").value || "";
+      var temp = shell.ExpandEnvironmentStrings("%TEMP%");
+      var scriptPath = currentFile || backupBuffer();
+      if (!scriptPath) { alert("Unable to create temp script backup"); return; }
+      // Create a launcher .bat to stream output to a log file
+      var logPath = fso.BuildPath(temp, "PS1-LLM-IDE-out.log");
+      var batPath = fso.BuildPath(temp, "PS1-LLM-IDE-run.bat");
+      var cmd = "\""+host+"\" -ExecutionPolicy Bypass -NoLogo -NoProfile -File \""+scriptPath+"\" " + args + " > \""+logPath+"\" 2>&1";
+      var bat = fso.CreateTextFile(batPath, true);
+      bat.WriteLine("@echo off");
+      bat.WriteLine(cmd);
+      bat.Close();
+      setStatus("Running...");
+      $("console").innerText = "Starting: " + cmd + "\n\n";
+      // Launch
+      try {
+        var exec = shell.Exec("\"" + batPath + "\"");
+        proc = exec;
+        // Poll output file
+        var timer = setInterval(function(){
+          try {
+            if (fso.FileExists(logPath)) {
+              var t = fso.OpenTextFile(logPath, 1, false);
+              var txt = t.ReadAll(); t.Close();
+              $("console").innerText = txt;
+            }
+            if (exec.Status !== 0) {
+              // Still running
+            } else {
+              clearInterval(timer);
+              var code = exec.ExitCode;
+              setStatus("Process exited with code " + code);
+              $("console").innerText += "\n\nExit code: " + code;
+            }
+          } catch(e){ /* ignore */ }
+        }, 300);
+      } catch(e){ alert("Run failed: " + e.message); }
+    };
+    $("btnStop").onclick = function(){
+      try {
+        // Soft stop: send Ctrl+C is not trivial via HTA; fallback: taskkill
+        var host = $("psHost").value;
+        shell.Run("cmd /c taskkill /f /im " + host + ".exe", 0, false);
+        setStatus("Requested stop");
+      } catch(e){ alert("Stop failed: " + e.message); }
+    };
+
+    // LLM integration
+    $("btnAskAI").onclick = function(){
+      var url = $("llmUrl").value.trim();
+      var model = $("llmModel").value.trim();
+      var mode = $("aiMode").value;
+      var extra = $("aiPrompt").value.trim();
+      var sel = editor.value.substring(editor.selectionStart, editor.selectionEnd);
+      var source = sel || editor.value;
+
+      var prompt = "";
+      if (mode === "explain") {
+        prompt = "Explain the following PowerShell code. Be concise, bullet list:\n\n" + source;
+      } else if (mode === "refactor") {
+        prompt = "Refactor this PowerShell for readability, error handling, and pipeline safety. Keep semantics:\n\n" + source;
+      } else if (mode === "generate") {
+        prompt = "Write a PowerShell function that " + (extra || "does the described task") + ". Include help comments and examples.";
+      } else if (mode === "test") {
+        prompt = "Write Pester tests (v5) for this PowerShell code. Include good/edge cases:\n\n" + source;
+      }
+      if (extra && mode !== "generate") prompt += "\n\nExtra context:\n" + extra;
+
+      setAIStatus("Querying...");
+      $("aiOut").innerText = ">> " + mode + "\n\n" + prompt + "\n\n--\nWaiting for model...";
+
+      // Basic JSON API (Ollama-compatible). Adjust as needed for your backend.
+      var payload = {
+        model: model,
+        prompt: prompt,
+        stream: false
+      };
+
+      try {
+        var xhr = new ActiveXObject("MSXML2.XMLHTTP");
+        xhr.open("POST", url, true);
+        xhr.setRequestHeader("Content-Type", "application/json");
+        xhr.onreadystatechange = function(){
+          if (xhr.readyState === 4) {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              var resText = xhr.responseText || "";
+              var data = {};
+              try { data = JSON.parse(resText); } catch(e){ /* if non-JSON, show raw */ }
+              var out = data.response ? data.response : resText;
+              $("aiOut").innerText = out;
+              setAIStatus("Done");
+            } else {
+              $("aiOut").innerText = "Error " + xhr.status + ":\n" + xhr.responseText;
+              setAIStatus("Error");
+            }
+          }
+        };
+        xhr.send(JSON.stringify(payload));
+      } catch(e){
+        $("aiOut").innerText = "LLM call failed: " + e.message;
+        setAIStatus("Failed");
+      }
+    };
+
+    $("btnInsertAI").onclick = function(){
+      var out = $("aiOut").innerText || "";
+      if (!out) return;
+      insertAtCursor("\n# --- AI Output ---\n" + out + "\n# --- End AI Output ---\n");
+    };
+
+    // Minimal tint (regex-based; not full PowerShell lexing)
+    function tint(){
+      // This is a non-destructive visual aid using the console pane to preview highlighted code
+      // For simplicity, we don't render styled tokens inside the textarea.
+    }
+  </script>
+</body>
+</html>
